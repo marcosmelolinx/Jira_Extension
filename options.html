@@ -1,0 +1,81 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Configurações — Bloqueio por Apontamento (Jira Server)</title>
+  <style>
+    body{font:14px system-ui,-apple-system,Segoe UI,Roboto,sans-serif;margin:24px}
+    label{display:block;margin-top:12px;font-weight:600}
+    input,textarea,select{width:100%;padding:8px;border:1px solid #ccd;border-radius:10px}
+    small{color:#666}
+    .row{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+    button{margin-top:16px;padding:10px 14px;border-radius:12px;border:0;background:#111;color:#fff;cursor:pointer}
+  </style>
+</head>
+<body>
+  <h1>Bloqueio por Apontamento (Jira Server)</h1>
+  <p>Configure o seletor do botão, a forma de extrair a issue key e a URL base do Jira.</p>
+
+  <div class="row">
+    <div>
+      <label>Seletor do botão de cancelamento/conclusão</label>
+      <input id="cancelButtonSelector" />
+      <small>Ex.: <code>button[aria-label="Cancel"]</code> ou <code>[data-testid^="issue-ops.transition#Cancel"]</code></small>
+    </div>
+    <div>
+      <label>Mensagem de bloqueio</label>
+      <input id="blockMessage" />
+    </div>
+  </div>
+
+  <label>Estratégia para obter a Issue</label>
+  <select id="demandIdStrategy">
+    <option value="url">URL (regex)</option>
+    <option value="dom">DOM (seletor)</option>
+  </select>
+
+  <div class="row">
+    <div>
+      <label>Regex da URL (grupo com a KEY)</label>
+      <input id="demandIdUrlRegex" />
+      <small>Padrão cobre <code>/browse/ABC-123</code>.</small>
+    </div>
+    <div>
+      <label>Seletor DOM do elemento com a KEY</label>
+      <input id="demandIdDomSelector" />
+      <small>Ex.: <code>[data-issue-key]</code></small>
+    </div>
+  </div>
+
+  <div class="row">
+    <div>
+      <label>Base URL do Jira</label>
+      <input id="baseUrl" />
+      <small>Ex.: <code>https://jira.linx.com.br</code>. Se vazio, usa <code>location.origin</code>.</small>
+    </div>
+    <div>
+      <label>Endpoint (template)</label>
+      <input id="apiTemplate" />
+      <small>Use <code>{baseUrl}</code> e <code>{id}</code>. Padrão consulta worklogs v2.</small>
+    </div>
+  </div>
+
+  <div class="row">
+    <div>
+      <label>
+        <input type="checkbox" id="debug" style="width: auto; margin-right: 8px;">
+        Modo Debug (logs no console)
+      </label>
+      <small>Ativa logs detalhados no console para troubleshooting.</small>
+    </div>
+    <div>
+      <label>Tamanho da página de worklogs</label>
+      <input type="number" id="worklogPageSize" min="20" max="1000" />
+      <small>Quantos worklogs buscar por página (20-1000).</small>
+    </div>
+  </div>
+
+  <button id="save">Salvar</button>
+  <script src="options.js"></script>
+</body>
+</html>

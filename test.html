@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Teste - Extensão Bloqueio Apontamento</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; }
+        .container { max-width: 800px; margin: 0 auto; }
+        .test-section { margin: 20px 0; padding: 15px; border: 1px solid #ccc; }
+        button, a { 
+            display: inline-block; 
+            margin: 5px; 
+            padding: 10px 15px; 
+            background: #0052cc; 
+            color: white; 
+            text-decoration: none; 
+            border: none; 
+            cursor: pointer; 
+        }
+        .debug-info { 
+            background: #f5f5f5; 
+            padding: 10px; 
+            margin: 10px 0; 
+            font-family: monospace; 
+            font-size: 12px;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Teste - Extensão Bloqueio Apontamento</h1>
+        
+        <div class="test-section">
+            <h2>Debug da Extensão</h2>
+            <div class="debug-info" id="debug-info">
+                <p>Status: Carregando...</p>
+            </div>
+            <button onclick="testExtension()">Testar Extensão</button>
+            <button onclick="toggleDebug()">Alternar Debug</button>
+        </div>
+
+        <div class="test-section">
+            <h2>Simular Botões de Transição do Jira</h2>
+            <p>Estes botões simulam os elementos que a extensão deve interceptar:</p>
+            
+            <!-- Simula botões diretos na toolbar -->
+            <a href="/secure/WorkflowUIDispatcher.jspa?id=12345&action=4" id="action_id_4" class="issueaction-workflow-transition">
+                <span class="transition-label">
+                    <span class="workflow-cell">Em Desenvolvimento</span>
+                    <span class="workflow-cell">
+                        <span class="jira-issue-status-lozenge">Done</span>
+                    </span>
+                </span>
+            </a>
+
+            <!-- Simula item de dropdown -->
+            <a href="/secure/WorkflowUIDispatcher.jspa?id=12345&action=5" class="aui-list-item-link issueaction-workflow-transition">
+                <span class="transition-label">
+                    <span class="workflow-cell">Em Desenvolvimento</span>
+                    <span class="workflow-cell">
+                        <span class="jira-issue-status-lozenge">Analysis</span>
+                    </span>
+                </span>
+            </a>
+
+            <!-- Simula botão que deve ser bloqueado -->
+            <a href="/secure/WorkflowUIDispatcher.jspa?id=12345&action=6" id="action_id_6" class="issueaction-workflow-transition">
+                <span class="transition-label">
+                    <span class="workflow-cell">Em Desenvolvimento</span>
+                    <span class="workflow-cell">
+                        <span class="jira-issue-status-lozenge">Cancelled</span>
+                    </span>
+                </span>
+            </a>
+        </div>
+
+        <div class="test-section">
+            <h2>Informações da Issue</h2>
+            <p>URL atual: <span id="current-url"></span></p>
+            <p>Issue Key detectada: <span id="issue-key"></span></p>
+            <button onclick="simulateJiraUrl()">Simular URL do Jira</button>
+        </div>
+    </div>
+
+    <script>
+        // Simula dados da URL do Jira
+        function simulateJiraUrl() {
+            const newUrl = 'https://jira.linx.com.br/browse/MODAJOI-92386';
+            history.replaceState({}, '', newUrl);
+            updatePageInfo();
+        }
+
+        function updatePageInfo() {
+            document.getElementById('current-url').textContent = window.location.href;
+            
+            // Tenta extrair a issue key
+            const match = window.location.pathname.match(/\/browse\/([A-Z][A-Z0-9]+-\d+)/i);
+            const issueKey = match ? match[1] : 'Não encontrada';
+            document.getElementById('issue-key').textContent = issueKey;
+        }
+
+        function testExtension() {
+            const debugInfo = document.getElementById('debug-info');
+            
+            if (window.__bloqueioApontamento) {
+                const config = window.__bloqueioApontamento.config();
+                const anchors = window.__bloqueioApontamento.testSelector(config.transitionAnchorsSelector);
+                
+                debugInfo.innerHTML = `
+                    <p><strong>Status:</strong> Extensão carregada ✓</p>
+                    <p><strong>Debug ativo:</strong> ${config.debug ? 'Sim' : 'Não'}</p>
+                    <p><strong>Elementos encontrados:</strong> ${anchors.length}</p>
+                    <p><strong>Seletor:</strong> ${config.transitionAnchorsSelector}</p>
+                    <p><strong>Issue Key:</strong> ${document.getElementById('issue-key').textContent}</p>
+                    <p><strong>Console:</strong> Verifique o console do navegador para logs detalhados</p>
+                `;
+            } else {
+                debugInfo.innerHTML = `
+                    <p><strong>Status:</strong> Extensão não detectada ❌</p>
+                    <p>A extensão pode não estar carregada ou habilitada para esta página.</p>
+                `;
+            }
+        }
+
+        function toggleDebug() {
+            if (window.__bloqueioApontamento) {
+                const config = window.__bloqueioApontamento.config();
+                config.debug = !config.debug;
+                chrome.storage.sync.set({ debug: config.debug });
+                testExtension();
+            }
+        }
+
+        // Atualiza informações da página ao carregar
+        updatePageInfo();
+        
+        // Testa a extensão após um tempo
+        setTimeout(testExtension, 2000);
+    </script>
+</body>
+</html>

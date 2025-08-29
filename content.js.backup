@@ -1,0 +1,1752 @@
+(function(){
+  const DEFAULTS = {
+    // Jira Server/DC
+    baseUrl: 'https://jira.linx.com.br',
+    // API Jira Server/DC v2
+    apiTemplate: '{baseUrl}/rest/api/2/issue/{id}/worklog',
+
+    // Issue key a partir da URL (ex.: /browse/MODAJOI-92386)
+    demandIdStrategy: 'url',
+    demandIdUrlRegex: /\/browse\/([A-Z][A-Z0-9]+-\d+)/i,
+    demandIdDomSelector: '[data-issue-key]',
+
+    // Seletores dos elementos de transição - expandidos
+    transitionAnchorsSelector:
+      'a.issueaction-workflow-transition, ' +
+      'a[href*="WorkflowUIDispatcher.jspa"][id^="action_id_"], ' + // botões diretos na toolbar
+      'a[href*="WorkflowUIDispatcher.jspa"].aui-list-item-link, ' +
+      'a[id^="action_id_"], ' + // IDs de ação
+      'button[data-transition-id], ' + // botões com data-transition-id
+      '[role="menuitem"][href*="WorkflowUIDispatcher"], ' + // itens de menu
+      '.transition-item a, ' + // links em itens de transição
+      '.workflow-transition a, ' + // links de workflow
+      '.opsbar-nav a[href*="WorkflowUIDispatcher"], ' + // barra de operações
+      '.workflow-ui-button', // botões de workflow
+
+    // 2) Trigger que abre o dropdown e o próprio dropdown
+    menuTriggerSelector: '#opsbar-transitions_more',
+    dropdownSelector: '#opsbar-transitions_more_drop',
+
+    // Status que NÃO disparam alerta
+    allowedStatuses: [
+      /^\s*backlog\s*$/i,
+      /^\s*to\s*dev\s*$/i,
+      /^\s*in\s*dev\s*$/i,
+      /^\s*analysis\s*$/i,
+      /an[áa]lise/i
+    ],
+
+    // Paginação para somar worklogs
+    worklogPageSize: 1000,
+    
+    // Debug mode
+    debug: true // Habilitado por padrão para identificar problemas
+  };
+
+  chrome.storage.sync.get(DEFAULTS, cfg => {
+    // Corrige os allowedStatuses se vieram como objetos vazios
+    if (cfg.allowedStatuses && cfg.allowedStatuses.some(item => typeof item === 'object' && !(item instanceof RegExp))) {
+      cfg.allowedStatuses = DEFAULTS.allowedStatuses;
+      log('Fixed invalid allowedStatuses configuration');
+    }
+    init(cfg);
+  });
+
+  function log(...args) {
+    const cfg = window.__apontConfig;
+    if (cfg?.debug) {
+      console.log('[Bloqueio Apontamento]', ...args);
+    }
+  }
+
+  function init(cfg){
+    window.__apontConfig = cfg; // Disponibiliza config globalmente para debug
+    log('Inicializando extensão com config:', cfg);
+    
+    // Aguarda um pouco antes de começar para garantir que a página foi carregada
+    setTimeout(() => {
+      const obs = new MutationObserver(debounce(() => {
+        log('DOM changed, reattaching...');
+        attachAll(cfg);
+      }, 200));
+      obs.observe(document.documentElement, { childList: true, subtree: true });
+      attachAll(cfg);
+
+      // Quando abrir o menu, espere render e conecte novamente
+      setupMenuTrigger(cfg);
+    }, 1000);
+  }
+
+  function setupMenuTrigger(cfg) {
+    const trigger = document.querySelector(cfg.menuTriggerSelector);
+    if (trigger && !trigger.__apontHookedOpen){
+      log('Hooking menu trigger:', trigger);
+      trigger.__apontHookedOpen = true;
+      ['click','keydown'].forEach(ev =>
+        trigger.addEventListener(ev, () => {
+          log('Menu trigger activated, reattaching in 200ms...');
+          setTimeout(() => attachAll(cfg), 200);
+        }, true)
+      );
+    }
+  }
+
+  // Debounce function para evitar muitas execuções
+  function debounce(func, wait) {
+    let timeout;
+    return function executedFunction(...args) {
+      const later = () => {
+        clearTimeout(timeout);
+        func(...args);
+      };
+      clearTimeout(timeout);
+      timeout = setTimeout(later, wait);
+    };
+  }
+
+  // Conecta handlers a todos os links de transição (toolbar + dropdown)
+  // Função para buscar accounts disponíveis do JIRA
+  async function getAvailableAccounts(cfg) {
+    try {
+      const jiraUrl = cfg.baseUrl || window.location.origin;
+      
+      // Tenta diferentes endpoints para buscar accounts/billing categories
+      const endpoints = [
+        '/rest/api/2/field', // Campos customizados
+        '/rest/api/2/myself', // Informações do usuário
+        '/rest/tempo-accounts/1/account', // Tempo (se instalado)
+        '/rest/api/2/project', // Projetos (pode ter billing info)
+      ];
+      
+      for (const endpoint of endpoints) {
+        try {
+          const response = await fetch(`${jiraUrl}${endpoint}`, {
+            credentials: 'same-origin'
+          });
+          
+          if (response.ok) {
+            const data = await response.json();
+            log('Account endpoint response:', endpoint, data);
+            
+            // Procura por campos relacionados a billing/account
+            if (Array.isArray(data)) {
+              const accountFields = data.filter(field => 
+                field.name && (
+                  field.name.toLowerCase().includes('account') ||
+                  field.name.toLowerCase().includes('billing') ||
+                  field.name.toLowerCase().includes('cost') ||
+                  field.name.toLowerCase().includes('opex') ||
+                  field.name.toLowerCase().includes('capex')
+                )
+              );
+              
+              if (accountFields.length > 0) {
+                log('Found account fields:', accountFields);
+                
+                // Se encontrou campos, tenta buscar as opções
+                for (const field of accountFields) {
+                  if (field.allowedValues && field.allowedValues.length > 0) {
+                    return field.allowedValues.map(v => v.name || v.value || v);
+                  }
+                }
+              }
+            }
+          }
+        } catch (err) {
+          log('Error with endpoint', endpoint, ':', err);
+        }
+      }
+      
+      // Se não encontrou nada, retorna opções padrão
+      log('No account options found, using defaults');
+      return [
+        'Opex - Não Capitalizavel',
+        'Capex - Capitalizavel', 
+        'Manutenção',
+        'Suporte'
+      ];
+      
+    } catch (error) {
+      log('Error fetching accounts:', error);
+      return [
+        'Opex - Não Capitalizavel',
+        'Capex - Capitalizavel',
+        'Manutenção', 
+        'Suporte'
+      ];
+    }
+  }
+
+  // Função para criar diálogo customizado com botões OK, Registrar e Cancelar
+  function showCustomDialog(message, issueKey, cfg) {
+    return new Promise((resolve) => {
+      // Remove diálogos existentes
+      const existingDialog = document.getElementById('worklog-custom-dialog');
+      if (existingDialog) {
+        existingDialog.remove();
+      }
+
+      // Cria overlay
+      const overlay = document.createElement('div');
+      overlay.id = 'worklog-custom-dialog';
+      overlay.style.cssText = `
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        background: rgba(0, 0, 0, 0.5);
+        z-index: 10000;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-family: Arial, sans-serif;
+      `;
+
+      // Cria diálogo
+      const dialog = document.createElement('div');
+      dialog.style.cssText = `
+        background: white;
+        padding: 20px;
+        border-radius: 8px;
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+        max-width: 400px;
+        min-width: 300px;
+        text-align: center;
+      `;
+
+      // Conteúdo do diálogo
+      dialog.innerHTML = `
+        <div style="margin-bottom: 20px; line-height: 1.4; white-space: pre-line;">${message}</div>
+        <div style="display: flex; gap: 10px; justify-content: center;">
+          <button id="dialog-ok" style="
+            background: #0052cc;
+            color: white;
+            border: none;
+            padding: 8px 16px;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 14px;
+          ">OK</button>
+          <button id="dialog-register" style="
+            background: #36b37e;
+            color: white;
+            border: none;
+            padding: 8px 16px;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 14px;
+          ">Registrar</button>
+          <button id="dialog-cancel" style="
+            background: #6b778c;
+            color: white;
+            border: none;
+            padding: 8px 16px;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 14px;
+          ">Cancelar</button>
+        </div>
+      `;
+
+      overlay.appendChild(dialog);
+      document.body.appendChild(overlay);
+
+      // Event listeners para os botões
+      document.getElementById('dialog-ok').onclick = () => {
+        overlay.remove();
+        resolve('ok');
+      };
+
+      document.getElementById('dialog-register').onclick = () => {
+        overlay.remove();
+        resolve('register');
+      };
+
+      document.getElementById('dialog-cancel').onclick = () => {
+        overlay.remove();
+        resolve('cancel');
+      };
+
+      // Fechar com ESC
+      const escHandler = (e) => {
+        if (e.key === 'Escape') {
+          overlay.remove();
+          document.removeEventListener('keydown', escHandler);
+          resolve('cancel');
+        }
+      };
+      document.addEventListener('keydown', escHandler);
+
+      // Fechar clicando fora
+      overlay.onclick = (e) => {
+        if (e.target === overlay) {
+          overlay.remove();
+          resolve('cancel');
+        }
+      };
+    });
+  }
+
+  // Função para buscar todos os apontamentos da demanda e exibir resumo
+  async function loadWorklogSummary(issueKey, cfg) {
+    try {
+      const jiraUrl = cfg.baseUrl || window.location.origin;
+      
+      // Busca todos os worklogs da issue
+      const response = await fetch(`${jiraUrl}/rest/api/2/issue/${issueKey}/worklog`, {
+        credentials: 'same-origin'
+      });
+      
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      
+      const data = await response.json();
+      const worklogs = data.worklogs || [];
+      
+      log('All worklogs for issue:', worklogs);
+      
+      // Agrupa por data
+      const worklogsByDate = {};
+      let totalSeconds = 0;
+      
+      worklogs.forEach(worklog => {
+        const date = new Date(worklog.started).toISOString().split('T')[0];
+        totalSeconds += worklog.timeSpentSeconds || 0;
+        
+        if (!worklogsByDate[date]) {
+          worklogsByDate[date] = [];
+        }
+        
+        worklogsByDate[date].push({
+          id: worklog.id,
+          timeSpentSeconds: worklog.timeSpentSeconds,
+          timeSpent: worklog.timeSpent,
+          comment: worklog.comment,
+          author: worklog.author?.displayName || 'Unknown'
+        });
+      });
+      
+      // Ordena as datas (mais recente primeiro)
+      const sortedDates = Object.keys(worklogsByDate).sort((a, b) => new Date(b) - new Date(a));
+      
+      // Monta HTML do resumo
+      let summaryHtml = `
+        <div style="background: #f8f9fa; border: 1px solid #dee2e6; border-radius: 4px; padding: 12px; margin-bottom: 15px;">
+          <h4 style="margin: 0 0 10px 0; color: #495057;">📊 Resumo de Apontamentos</h4>
+          <div style="margin-bottom: 10px;">
+            <strong>Total geral:</strong> ${formatHhMm(totalSeconds)}
+          </div>
+      `;
+      
+      if (sortedDates.length === 0) {
+        summaryHtml += '<div style="color: #6c757d; font-style: italic;">Nenhum apontamento encontrado para esta demanda.</div>';
+      } else {
+        summaryHtml += '<div style="max-height: 120px; overflow-y: auto; font-size: 13px;">';
+        
+        sortedDates.slice(0, 10).forEach(date => { // Mostra últimos 10 dias
+          const dayWorklogs = worklogsByDate[date];
+          const dayTotal = dayWorklogs.reduce((sum, w) => sum + (w.timeSpentSeconds || 0), 0);
+          const formattedDate = new Date(date + 'T12:00:00').toLocaleDateString('pt-BR');
+          
+          summaryHtml += `
+            <div style="margin-bottom: 4px; padding: 4px; background: white; border-radius: 2px;">
+              <strong>${formattedDate}:</strong> ${formatHhMm(dayTotal)}
+              ${dayWorklogs.length > 1 ? ` (${dayWorklogs.length} registros)` : ''}
+            </div>
+          `;
+        });
+        
+        if (sortedDates.length > 10) {
+          summaryHtml += `<div style="color: #6c757d; font-style: italic;">... e mais ${sortedDates.length - 10} dias</div>`;
+        }
+        
+        summaryHtml += '</div>';
+      }
+      
+      summaryHtml += '</div>';
+      
+      return {
+        summaryHtml,
+        worklogsByDate,
+        totalSeconds
+      };
+      
+    } catch (error) {
+      log('Error loading worklog summary:', error);
+      return {
+        summaryHtml: '<div style="color: #dc3545;">Erro ao carregar resumo de apontamentos</div>',
+        worklogsByDate: {},
+        totalSeconds: 0
+      };
+    }
+  }
+
+  // Função para carregar dados de apontamento existente para o dia selecionado
+  async function loadExistingWorklogForDate(issueKey, date, worklogsByDate) {
+    try {
+      const dayWorklogs = worklogsByDate[date] || [];
+      
+      if (dayWorklogs.length === 0) {
+        log('No existing worklog for date:', date);
+        return null;
+      }
+      
+      // Se há mais de um worklog no dia, soma todos
+      const totalSeconds = dayWorklogs.reduce((sum, w) => sum + (w.timeSpentSeconds || 0), 0);
+      const comments = dayWorklogs.map(w => w.comment).filter(c => c && c.trim()).join(' | ');
+      
+      log('Found existing worklog for date:', date, {
+        totalSeconds,
+        comments,
+        count: dayWorklogs.length
+      });
+      
+      return {
+        totalSeconds,
+        comments,
+        worklogs: dayWorklogs
+      };
+      
+    } catch (error) {
+      log('Error loading existing worklog:', error);
+      return null;
+    }
+  }
+
+  // Função para mostrar interface de registro de apontamentos
+  async function showWorklogRegistrationDialog(issueKey, cfg) {
+    return new Promise(async (resolve) => {
+      // Remove diálogos existentes
+      const existingDialog = document.getElementById('worklog-registration-dialog');
+      if (existingDialog) {
+        existingDialog.remove();
+      }
+
+      // Carrega resumo de apontamentos
+      const { summaryHtml, worklogsByDate, totalSeconds } = await loadWorklogSummary(issueKey, cfg);
+
+      // Cria overlay
+      const overlay = document.createElement('div');
+      overlay.id = 'worklog-registration-dialog';
+      overlay.style.cssText = `
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        background: rgba(0, 0, 0, 0.5);
+        z-index: 10001;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-family: Arial, sans-serif;
+      `;
+
+      // Data atual formatada corretamente
+      const today = new Date();
+      // Corrige o fuso horário para evitar problemas de data
+      const localDate = new Date(today.getTime() - (today.getTimezoneOffset() * 60000));
+      const dateStr = localDate.toISOString().split('T')[0];
+      
+      log('Current date:', today, 'Formatted date:', dateStr);
+
+      // Busca accounts disponíveis
+      const accounts = await getAvailableAccounts(cfg);
+      log('Available accounts:', accounts);
+
+      // Cria diálogo
+      const dialog = document.createElement('div');
+      dialog.style.cssText = `
+        background: white;
+        padding: 25px;
+        border-radius: 8px;
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+        max-width: 550px;
+        min-width: 500px;
+        max-height: 85vh;
+        overflow-y: auto;
+      `;
+
+      // Gera as opções do dropdown de accounts
+      const accountOptions = accounts.map((account, index) => 
+        `<option value="${account}" ${index === 0 ? 'selected' : ''}>${account}</option>`
+      ).join('');
+
+      // Conteúdo do diálogo - versão corrigida
+      const dialogContent = `
+        <h3 style="margin: 0 0 20px 0; color: #172b4d;">✅ Registrar Apontamento</h3>
+        <div style="margin-bottom: 15px;">
+          <strong>Issue:</strong> ${issueKey}
+        </div>
+        
+        ${summaryHtml}
+        
+        <!-- Campo informativo combinado -->
+        <div style="margin-bottom: 15px; padding: 10px; background: #f4f5f7; border-radius: 4px; border-left: 4px solid #0052cc;">
+          <div id="selected-info" style="font-weight: bold; color: #172b4d;">
+            Clique em um tipo de trabalho abaixo para começar
+          </div>
+        </div>
+        
+        <div style="margin-bottom: 15px;">
+          <label style="display: block; margin-bottom: 10px; font-weight: bold;">Tipo de Trabalho:</label>
+          <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+            <button type="button" class="worklog-type-btn" data-type="Desenvolvimento" style="padding: 10px 20px; border: 2px solid #0052cc; background: white; color: #0052cc; border-radius: 6px; cursor: pointer; font-size: 14px; font-weight: 500; transition: all 0.2s;">Desenvolvimento</button>
+            <button type="button" class="worklog-type-btn" data-type="Teste" style="padding: 10px 20px; border: 2px solid #36b37e; background: white; color: #36b37e; border-radius: 6px; cursor: pointer; font-size: 14px; font-weight: 500; transition: all 0.2s;">Teste</button>
+            <button type="button" class="worklog-type-btn" data-type="Análise" style="padding: 10px 20px; border: 2px solid #ff8b00; background: white; color: #ff8b00; border-radius: 6px; cursor: pointer; font-size: 14px; font-weight: 500; transition: all 0.2s;">Análise</button>
+          </div>
+          <input type="hidden" id="worklog-type" />
+        </div>
+
+        <div style="margin-bottom: 15px;">
+          <label style="display: block; margin-bottom: 5px; font-weight: bold;">
+            Account: 
+            <button type="button" id="refresh-accounts" style="background: none; border: 1px solid #ddd; border-radius: 3px; padding: 2px 6px; font-size: 11px; cursor: pointer; margin-left: 8px;">🔄</button>
+          </label>
+          <select id="worklog-account" style="width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px;">
+            ${accountOptions}
+          </select>
+          <small style="color: #666;">Primeiro item selecionado por padrão. Clique em 🔄 para atualizar.</small>
+        </div>
+
+        <div style="margin-bottom: 15px;">
+          <label style="display: block; margin-bottom: 5px; font-weight: bold;">Data:</label>
+          <input type="date" id="worklog-date" value="${dateStr}" style="width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px;" />
+        </div>
+
+        <div style="margin-bottom: 15px;">
+          <label style="display: block; margin-bottom: 5px; font-weight: bold;">Tempo de Trabalho:</label>
+          <div style="display: flex; gap: 10px; align-items: center;">
+            <input type="number" id="worklog-hours" placeholder="Horas" min="0" max="23" value="1" style="flex: 1; padding: 8px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px;" />
+            <span>h</span>
+            <input type="number" id="worklog-minutes" placeholder="Minutos" min="0" max="59" value="30" style="flex: 1; padding: 8px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px;" />
+            <span>m</span>
+          </div>
+          <small style="color: #666;">Tempo padrão: 1h 30m. Ajuste conforme necessário.</small>
+        </div>
+
+        <div style="margin-bottom: 15px;">
+          <label style="display: block; margin-bottom: 5px; font-weight: bold;">Estimativa Restante:</label>
+          <input type="text" id="worklog-remaining" placeholder="Ex: 2h, 30m, 1d 4h (deixe vazio se não souber)" style="width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px;" />
+          <small style="color: #666;">Opcional: tempo estimado restante para concluir a task. Se deixar vazio, não será alterado.</small>
+        </div>
+
+        <div style="margin-bottom: 20px;">
+          <label style="display: block; margin-bottom: 5px; font-weight: bold;">Descrição (opcional):</label>
+          <textarea id="worklog-description" placeholder="Descrição adicional do trabalho... (se vazio, usará o tipo selecionado)" style="width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px; min-height: 60px; resize: vertical;"></textarea>
+        </div>
+
+        <div style="display: flex; gap: 10px; justify-content: flex-end;">
+          <button id="worklog-cancel" style="background: #6b778c; color: white; border: none; padding: 10px 20px; border-radius: 4px; cursor: pointer; font-size: 14px;">Cancelar</button>
+          <button id="worklog-save" style="background: #36b37e; color: white; border: none; padding: 10px 20px; border-radius: 4px; cursor: pointer; font-size: 14px; opacity: 0.5;" disabled>Update</button>
+        </div>
+
+        <div id="worklog-status" style="margin-top: 15px; padding: 10px; border-radius: 4px; display: none;"></div>
+      `;
+      
+      dialog.innerHTML = dialogContent;
+
+      overlay.appendChild(dialog);
+      document.body.appendChild(overlay);
+
+      // Variável para controlar o tipo selecionado
+      let selectedType = null;
+
+      // Event listeners para os botões de tipo
+      const typeButtons = document.querySelectorAll('.worklog-type-btn');
+      const saveButton = document.getElementById('worklog-save');
+      
+      typeButtons.forEach(button => {
+        button.onclick = () => {
+          // Remove seleção de todos os botões
+          typeButtons.forEach(btn => {
+            btn.style.background = 'white';
+            btn.style.color = btn.style.borderColor;
+            btn.style.fontWeight = '500';
+          });
+          
+          // Seleciona o botão clicado
+          button.style.background = button.style.borderColor;
+          button.style.color = 'white';
+          button.style.fontWeight = '600';
+          
+          // Atualiza tipo selecionado
+          selectedType = button.dataset.type;
+          document.getElementById('worklog-type').value = selectedType;
+          
+          // Atualiza o campo informativo
+          const selectedInfo = document.getElementById('selected-info');
+          const accountSelect = document.getElementById('worklog-account');
+          const selectedAccount = accountSelect.options[accountSelect.selectedIndex].text;
+          
+          selectedInfo.innerHTML = `[TIPO: ${selectedType}] [ACCOUNT: ${selectedAccount}]`;
+          selectedInfo.style.color = '#0052cc';
+          
+          // Habilita o botão salvar
+          saveButton.disabled = false;
+          saveButton.style.opacity = '1';
+          
+          log('Selected work type:', selectedType);
+        };
+      });
+
+      // Event listener para atualizar info quando account mudar
+      document.getElementById('worklog-account').onchange = () => {
+        if (selectedType) {
+          const selectedInfo = document.getElementById('selected-info');
+          const accountSelect = document.getElementById('worklog-account');
+          const selectedAccount = accountSelect.options[accountSelect.selectedIndex].text;
+          
+          selectedInfo.innerHTML = `[TIPO: ${selectedType}] [ACCOUNT: ${selectedAccount}]`;
+          selectedInfo.style.color = '#0052cc';
+        }
+      };
+
+      // Event listener para quando a data mudar - carrega dados existentes
+      document.getElementById('worklog-date').onchange = async () => {
+        const selectedDate = document.getElementById('worklog-date').value;
+        const existingWorklog = await loadExistingWorklogForDate(issueKey, selectedDate, worklogsByDate);
+        
+        if (existingWorklog) {
+          // Carrega dados existentes nos campos
+          const hours = Math.floor(existingWorklog.totalSeconds / 3600);
+          const minutes = Math.floor((existingWorklog.totalSeconds % 3600) / 60);
+          
+          document.getElementById('worklog-hours').value = hours;
+          document.getElementById('worklog-minutes').value = minutes;
+          document.getElementById('worklog-description').value = existingWorklog.comments;
+          
+          // Mostra aviso
+          showStatus(`Encontrado apontamento existente: ${formatHhMm(existingWorklog.totalSeconds)}. Dados carregados para edição.`, 'info');
+          
+          log('Loaded existing worklog data:', existingWorklog);
+        } else {
+          // Limpa campos se não há apontamento
+          document.getElementById('worklog-hours').value = '1';
+          document.getElementById('worklog-minutes').value = '30';
+          document.getElementById('worklog-description').value = '';
+          
+          const statusDiv = document.getElementById('worklog-status');
+          statusDiv.style.display = 'none';
+        }
+      };
+
+      // Função para mostrar status
+      function showStatus(message, type = 'info') {
+        const statusDiv = document.getElementById('worklog-status');
+        statusDiv.innerHTML = message;
+        statusDiv.style.display = 'block';
+        
+        if (type === 'error') {
+          statusDiv.style.background = '#ffebee';
+          statusDiv.style.border = '1px solid #f44336';
+          statusDiv.style.color = '#d32f2f';
+        } else if (type === 'success') {
+          statusDiv.style.background = '#e8f5e8';
+          statusDiv.style.border = '1px solid #4caf50';
+          statusDiv.style.color = '#2e7d32';
+        } else {
+          statusDiv.style.background = '#e3f2fd';
+          statusDiv.style.border = '1px solid #2196f3';
+          statusDiv.style.color = '#1976d2';
+        }
+      }
+
+      // Event listener para refresh de accounts
+      document.getElementById('refresh-accounts').onclick = async () => {
+        showStatus('Atualizando lista de accounts...', 'info');
+        try {
+          const newAccounts = await getAvailableAccounts(cfg, true); // force refresh
+          const accountSelect = document.getElementById('worklog-account');
+          
+          // Salva seleção atual
+          const currentValue = accountSelect.value;
+          
+          // Limpa e repopula
+          accountSelect.innerHTML = newAccounts.map((account, index) => 
+            `<option value="${account}" ${account === currentValue ? 'selected' : ''}>${account}</option>`
+          ).join('');
+          
+          showStatus(`Lista atualizada com ${newAccounts.length} accounts.`, 'success');
+          
+          // Atualiza info se tipo está selecionado
+          if (selectedType) {
+            const selectedInfo = document.getElementById('selected-info');
+            const selectedAccount = accountSelect.options[accountSelect.selectedIndex].text;
+            selectedInfo.innerHTML = `[TIPO: ${selectedType}] [ACCOUNT: ${selectedAccount}]`;
+          }
+        } catch (error) {
+          showStatus('Erro ao atualizar accounts: ' + error.message, 'error');
+        }
+      };
+
+      // Event listener para cancelar
+      document.getElementById('worklog-cancel').onclick = () => {
+        overlay.remove();
+        resolve(false);
+      };
+
+      // Event listener para salvar
+      document.getElementById('worklog-save').onclick = async () => {
+        if (!selectedType) {
+          showStatus('Selecione um tipo de trabalho antes de salvar.', 'error');
+          return;
+        }
+
+        const accountValue = document.getElementById('worklog-account').value;
+        const dateValue = document.getElementById('worklog-date').value;
+        const hours = parseInt(document.getElementById('worklog-hours').value) || 0;
+        const minutes = parseInt(document.getElementById('worklog-minutes').value) || 0;
+        const remainingText = document.getElementById('worklog-remaining').value.trim();
+        const description = document.getElementById('worklog-description').value.trim();
+
+        // Validações
+        if (!accountValue) {
+          showStatus('Account é obrigatório.', 'error');
+          return;
+        }
+
+        if (!dateValue) {
+          showStatus('Data é obrigatória.', 'error');
+          return;
+        }
+
+        if (hours === 0 && minutes === 0) {
+          showStatus('Tempo de trabalho deve ser maior que zero.', 'error');
+          return;
+        }
+
+        const timeSpentSeconds = (hours * 3600) + (minutes * 60);
+        
+        // Verifica se já existe worklog para esta data
+        const existingWorklog = await loadExistingWorklogForDate(issueKey, dateValue, worklogsByDate);
+        
+        showStatus('Salvando apontamento...', 'info');
+        saveButton.disabled = true;
+
+        try {
+          let result;
+          
+          if (existingWorklog) {
+            // Atualiza worklog existente
+            log('Updating existing worklog:', existingWorklog.id);
+            result = await updateWorklog(existingWorklog.id, {
+              type: selectedType,
+              account: accountValue,
+              date: dateValue,
+              timeSpentSeconds: timeSpentSeconds,
+              description: description || selectedType,
+              remainingEstimate: remainingText
+            }, cfg);
+          } else {
+            // Cria novo worklog
+            log('Creating new worklog');
+            result = await saveWorklog({
+              issueKey: issueKey,
+              type: selectedType,
+              account: accountValue,
+              date: dateValue,
+              timeSpentSeconds: timeSpentSeconds,
+              description: description || selectedType,
+              remainingEstimate: remainingText
+            }, cfg);
+          }
+
+          if (result.success) {
+            const actionText = existingWorklog ? 'atualizado' : 'salvo';
+            showStatus(`✅ Apontamento ${actionText} com sucesso! Total: ${formatHhMm(timeSpentSeconds)}`, 'success');
+            
+            setTimeout(() => {
+              overlay.remove();
+              resolve(true);
+            }, 1500);
+          } else {
+            showStatus(`❌ Erro ao salvar: ${result.error}`, 'error');
+            saveButton.disabled = false;
+          }
+        } catch (error) {
+          log('Error saving worklog:', error);
+          showStatus(`❌ Erro ao salvar: ${error.message}`, 'error');
+          saveButton.disabled = false;
+        }
+      };
+
+      // Fechar com ESC
+      const handleEscape = (e) => {
+        if (e.key === 'Escape') {
+          overlay.remove();
+          resolve(false);
+          document.removeEventListener('keydown', handleEscape);
+        }
+      };
+      document.addEventListener('keydown', handleEscape);
+    });
+  }
+
+      // Botão para atualizar accounts
+      document.getElementById('refresh-accounts').onclick = async () => {
+        const accountSelect = document.getElementById('worklog-account');
+        const refreshBtn = document.getElementById('refresh-accounts');
+        
+        refreshBtn.textContent = '⏳';
+        refreshBtn.disabled = true;
+        
+        try {
+          const newAccounts = await getAvailableAccounts(cfg);
+          
+          // Limpa as opções atuais
+          accountSelect.innerHTML = '';
+          
+          // Adiciona as novas opções
+          newAccounts.forEach((account, index) => {
+            const option = document.createElement('option');
+            option.value = account;
+            option.textContent = account;
+            if (index === 0) option.selected = true;
+            accountSelect.appendChild(option);
+          });
+          
+          log('Accounts refreshed:', newAccounts);
+          
+        } catch (error) {
+          log('Error refreshing accounts:', error);
+        } finally {
+          refreshBtn.textContent = '🔄';
+          refreshBtn.disabled = false;
+        }
+      };
+
+      // Event listeners
+      document.getElementById('worklog-cancel').onclick = () => {
+        overlay.remove();
+        resolve();
+      };
+
+      document.getElementById('worklog-save').onclick = async () => {
+        if (!selectedType) {
+          showStatus('Por favor, selecione o tipo de trabalho.', 'error');
+          return;
+        }
+
+        const type = selectedType;
+        const account = document.getElementById('worklog-account').value;
+        const date = document.getElementById('worklog-date').value;
+        const hours = parseInt(document.getElementById('worklog-hours').value) || 0;
+        const minutes = parseInt(document.getElementById('worklog-minutes').value) || 0;
+        const userDescription = document.getElementById('worklog-description').value.trim();
+        const remainingEstimate = document.getElementById('worklog-remaining').value.trim();
+
+        // Debug: verifica todos os valores capturados
+        log('Form values captured:', {
+          type,
+          account,
+          date,
+          hours,
+          minutes,
+          userDescription,
+          remainingEstimate,
+          selectedType,
+          formDate: document.getElementById('worklog-date').value,
+          currentDate: new Date().toISOString().split('T')[0]
+        });
+
+        if (hours === 0 && minutes === 0) {
+          showStatus('Por favor, informe o tempo a ser registrado.', 'error');
+          return;
+        }
+
+        // Monta a descrição conforme a regra
+        let finalDescription;
+        if (userDescription) {
+          finalDescription = userDescription; // Usa a descrição do usuário
+        } else {
+          finalDescription = type; // Se não há descrição, usa o tipo selecionado
+        }
+
+        const totalSeconds = (hours * 3600) + (minutes * 60);
+        
+        try {
+          showStatus('Verificando apontamentos existentes...', 'info');
+          
+          // Busca apontamentos existentes para a data
+          const existingWorklogs = await getWorklogsForDate(issueKey, date, cfg);
+          
+          if (existingWorklogs.length > 0) {
+            const existingTime = existingWorklogs[0].timeSpentSeconds;
+            const existingHours = Math.floor(existingTime / 3600);
+            const existingMinutes = Math.floor((existingTime % 3600) / 60);
+            const newTotalSeconds = existingTime + totalSeconds;
+            const newHours = Math.floor(newTotalSeconds / 3600);
+            const newMinutes = Math.floor((newTotalSeconds % 3600) / 60);
+            
+            showStatus(`Encontrado apontamento existente: ${existingHours}h ${existingMinutes}m. Novo total será: ${newHours}h ${newMinutes}m`, 'info');
+          } else {
+            showStatus(`Nenhum apontamento encontrado para ${date}. Criando novo apontamento.`, 'info');
+          }
+          
+          showStatus('Salvando apontamento...', 'info');
+          
+          // Investigar campos disponíveis (apenas uma vez por sessão)
+          if (!window.__worklogFieldsInvestigated) {
+            await investigateWorklogFields(issueKey, cfg);
+            window.__worklogFieldsInvestigated = true;
+          }
+          
+          await saveWorklog(issueKey, type, date, totalSeconds, finalDescription, account, remainingEstimate, cfg);
+          showStatus('Apontamento salvo com sucesso!', 'success');
+          
+          setTimeout(() => {
+            overlay.remove();
+            resolve();
+          }, 2000);
+        } catch (error) {
+          showStatus(`Erro ao salvar: ${error.message}`, 'error');
+        }
+      };
+
+      // Função para mostrar status
+      function showStatus(message, type) {
+        const statusDiv = document.getElementById('worklog-status');
+        statusDiv.style.display = 'block';
+        statusDiv.textContent = message;
+        
+        if (type === 'error') {
+          statusDiv.style.background = '#ffebee';
+          statusDiv.style.color = '#c62828';
+          statusDiv.style.border = '1px solid #e57373';
+        } else if (type === 'success') {
+          statusDiv.style.background = '#e8f5e8';
+          statusDiv.style.color = '#2e7d32';
+          statusDiv.style.border = '1px solid #81c784';
+        } else {
+          statusDiv.style.background = '#e3f2fd';
+          statusDiv.style.color = '#1565c0';
+          statusDiv.style.border = '1px solid #64b5f6';
+        }
+      }
+
+      // Fechar com ESC
+      const escHandler = (e) => {
+        if (e.key === 'Escape') {
+          overlay.remove();
+          document.removeEventListener('keydown', escHandler);
+          resolve();
+        }
+      };
+      document.addEventListener('keydown', escHandler);
+
+      // Fechar clicando fora
+      overlay.onclick = (e) => {
+        if (e.target === overlay) {
+          overlay.remove();
+          resolve(false);
+        }
+      };
+
+      // Fechar com ESC
+      const handleEscape = (e) => {
+        if (e.key === 'Escape') {
+          overlay.remove();
+          resolve(false);
+          document.removeEventListener('keydown', handleEscape);
+        }
+      };
+      document.addEventListener('keydown', handleEscape);
+    });
+  }
+
+  // Função para atualizar um worklog existente
+  async function updateWorklog(worklogId, worklogData, cfg) {
+    try {
+      log('Updating worklog:', worklogId, worklogData);
+
+      // Converte dados para formato do Tempo
+      const payload = {
+        attributes: {
+          _TiposdeRegistros_: {
+            workAttributeId: 5,
+            value: worklogData.type
+          },
+          _Account_: {
+            workAttributeId: 13,
+            value: mapAccountValue(worklogData.account)
+          }
+        },
+        worker: cfg.currentUser,
+        timeSpentSeconds: worklogData.timeSpentSeconds,
+        originTaskId: worklogData.issueKey || extractIssueKeyFromUrl(),
+        comment: worklogData.description || worklogData.type
+      };
+
+      log('Update payload:', payload);
+
+      // Faz a requisição PUT para atualizar o worklog
+      const response = await fetch(`${cfg.jiraUrl}/rest/tempo-timesheets/4/worklogs/${worklogId}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json'
+        },
+        body: JSON.stringify(payload)
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        log('Update worklog error response:', errorText);
+        throw new Error(`Erro na API: ${response.status} - ${errorText}`);
+      }
+
+      const result = await response.json();
+      log('Update worklog success:', result);
+
+      // Atualiza remaining estimate se fornecido
+      if (worklogData.remainingEstimate !== undefined && worklogData.remainingEstimate.trim() !== '') {
+        try {
+          await updateRemainingEstimate(worklogData.issueKey || extractIssueKeyFromUrl(), worklogData.remainingEstimate, cfg);
+        } catch (estimateError) {
+          log('Warning: Failed to update remaining estimate:', estimateError);
+          // Não falha a operação se não conseguir atualizar a estimativa
+        }
+      }
+
+      return { success: true, data: result };
+    } catch (error) {
+      log('Error updating worklog:', error);
+      return { success: false, error: error.message };
+    }
+  }
+
+  // Função para converter estimativa em formato legível para segundos (se necessário)
+  function parseTimeEstimate(timeStr) {
+    if (!timeStr) return "";
+    
+    // Se já está em formato curto como "2h", "30m", "1d", retorna como está
+    if (/^\d+[hdm]$/.test(timeStr.replace(/\s+/g, ''))) {
+      return timeStr;
+    }
+    
+    // Se está em formato mais complexo, tenta converter
+    const timePattern = /(\d+)\s*([hdm])/gi;
+    const matches = [...timeStr.matchAll(timePattern)];
+    
+    if (matches.length > 0) {
+      // Converte para formato simplificado
+      let totalMinutes = 0;
+      matches.forEach(match => {
+        const value = parseInt(match[1]);
+        const unit = match[2].toLowerCase();
+        
+        if (unit === 'h') {
+          totalMinutes += value * 60;
+        } else if (unit === 'm') {
+          totalMinutes += value;
+        } else if (unit === 'd') {
+          totalMinutes += value * 8 * 60; // 8 horas por dia
+        }
+      });
+      
+      // Converte de volta para formato legível
+      if (totalMinutes >= 480) { // 8 horas ou mais
+        const days = Math.floor(totalMinutes / 480);
+        const hours = Math.floor((totalMinutes % 480) / 60);
+        const minutes = totalMinutes % 60;
+        
+        let result = `${days}d`;
+        if (hours > 0) result += ` ${hours}h`;
+        if (minutes > 0) result += ` ${minutes}m`;
+        return result;
+      } else if (totalMinutes >= 60) {
+        const hours = Math.floor(totalMinutes / 60);
+        const minutes = totalMinutes % 60;
+        
+        let result = `${hours}h`;
+        if (minutes > 0) result += ` ${minutes}m`;
+        return result;
+      } else {
+        return `${totalMinutes}m`;
+      }
+    }
+    
+    // Se não conseguir parsear, retorna como está
+    return timeStr;
+  }
+
+  // Função para mapear valores de account para o formato esperado pelo Tempo
+  function mapAccountValue(account) {
+    const accountStr = (account || '').toLowerCase();
+    
+    if (accountStr.includes('opex') || accountStr.includes('não capitalizavel')) {
+      return 'Opex';
+    } else if (accountStr.includes('capex') || accountStr.includes('capitalizavel')) {
+      return 'Capex';
+    } else if (accountStr.includes('manutenção')) {
+      return 'Manutenção';
+    } else if (accountStr.includes('suporte')) {
+      return 'Suporte';
+    }
+    
+    // Se não reconhecer, tenta pegar a primeira palavra
+    const firstWord = account.split(' ')[0];
+    return firstWord || account;
+  }
+
+  // Função para salvar worklog via API do Tempo
+  async function saveWorklog(issueKey, type, date, timeSpentSeconds, description, account, remainingEstimate, cfg) {
+    try {
+      log('Saving worklog via Tempo API:', { issueKey, type, date, timeSpentSeconds, description, account, remainingEstimate });
+
+      const jiraUrl = cfg.baseUrl || window.location.origin;
+
+      // Verifica se já existe worklog para esta data
+      const existingWorklogs = await getWorklogsForDate(issueKey, date, cfg);
+      
+      // Busca o ID da issue no JIRA
+      const issueResponse = await fetch(`${jiraUrl}/rest/api/2/issue/${issueKey}`, {
+        credentials: 'same-origin'
+      });
+      
+      if (!issueResponse.ok) {
+        throw new Error(`Erro ao buscar issue: ${issueResponse.status}`);
+      }
+      
+      const issueData = await issueResponse.json();
+      const originTaskId = issueData.id;
+      
+      // Busca informações do usuário atual
+      const userResponse = await fetch(`${jiraUrl}/rest/api/2/myself`, {
+        credentials: 'same-origin'
+      });
+      
+      if (!userResponse.ok) {
+        throw new Error(`Erro ao buscar usuário: ${userResponse.status}`);
+      }
+      
+      const userData = await userResponse.json();
+      const worker = userData.key || userData.name || userData.accountId;
+      
+      // Monta payload no formato do Tempo Timesheets
+      const tempoPayload = {
+        attributes: {
+          "_TiposdeRegistros_": {
+            name: "Tipos de Registros",
+            workAttributeId: 5,
+            value: type
+          },
+          "_Account_": {
+            name: "Account", 
+            workAttributeId: 13,
+            value: mapAccountValue(account)
+          }
+        },
+        billableSeconds: "",
+        worker: worker,
+        comment: description || "",
+        started: date,
+        timeSpentSeconds: timeSpentSeconds,
+        originTaskId: originTaskId,
+        remainingEstimate: parseTimeEstimate(remainingEstimate),
+        endDate: null,
+        includeNonWorkingDays: false
+      };
+      
+      log('Tempo payload:', tempoPayload);
+
+      // Se já existe worklog, soma o tempo
+      if (existingWorklogs.length > 0) {
+        const existingTime = existingWorklogs[0].timeSpentSeconds;
+        tempoPayload.timeSpentSeconds = existingTime + timeSpentSeconds;
+        log('Somando ao tempo existente:', existingTime, '+', timeSpentSeconds, '=', tempoPayload.timeSpentSeconds);
+      }
+
+      // Primeiro tenta a API do Tempo
+      try {
+        const tempoResponse = await fetch(`${jiraUrl}/rest/tempo-timesheets/4/worklogs/`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json'
+          },
+          credentials: 'same-origin',
+          body: JSON.stringify(tempoPayload)
+        });
+
+        if (tempoResponse.ok) {
+          const tempoResult = await tempoResponse.json();
+          log('Worklog salvo com sucesso via Tempo API:', tempoResult);
+          return tempoResult;
+        } else {
+          const tempoError = await tempoResponse.text();
+          log('Erro na Tempo API:', tempoResponse.status, tempoError);
+          throw new Error(`Tempo API falhou: ${tempoResponse.status} - ${tempoError}`);
+        }
+      } catch (tempoError) {
+        log('Erro ao tentar Tempo API:', tempoError);
+        
+        // Fallback para API padrão do JIRA com comentário estruturado
+        log('Tentando fallback para API padrão do JIRA...');
+        
+        const fallbackPayload = {
+          timeSpentSeconds: tempoPayload.timeSpentSeconds,
+          started: `${date}T09:00:00.000+0000`,
+          comment: buildStructuredComment(type, account, description)
+        };
+        
+        log('Fallback payload:', fallbackPayload);
+        
+        let fallbackUrl;
+        let method;
+        
+        if (existingWorklogs.length > 0) {
+          fallbackUrl = `${jiraUrl}/rest/api/2/issue/${issueKey}/worklog/${existingWorklogs[0].id}`;
+          method = 'PUT';
+        } else {
+          fallbackUrl = `${jiraUrl}/rest/api/2/issue/${issueKey}/worklog`;
+          method = 'POST';
+        }
+        
+        const fallbackResponse = await fetch(fallbackUrl, {
+          method: method,
+          headers: {
+            'Content-Type': 'application/json'
+          },
+          credentials: 'same-origin',
+          body: JSON.stringify(fallbackPayload)
+        });
+        
+        if (!fallbackResponse.ok) {
+          const fallbackError = await fallbackResponse.text();
+          throw new Error(`Ambas APIs falharam. Ultimo erro: ${fallbackResponse.status} - ${fallbackError}`);
+        }
+        
+        const fallbackResult = await fallbackResponse.json();
+        log('Worklog salvo com sucesso via API padrão (fallback):', fallbackResult);
+        return fallbackResult;
+      }
+
+    } catch (error) {
+      log('Erro ao salvar worklog:', error);
+      throw error;
+    }
+  }
+
+  // Função para investigar campos disponíveis no JIRA específico
+  async function investigateWorklogFields(issueKey, cfg) {
+    try {
+      const jiraUrl = cfg.baseUrl || window.location.origin;
+      
+      log('=== INVESTIGANDO CAMPOS DO WORKLOG ===');
+      
+      // 1. Verificar worklog existente para ver estrutura
+      try {
+        const worklogResponse = await fetch(`${jiraUrl}/rest/api/2/issue/${issueKey}/worklog?maxResults=1`, {
+          credentials: 'same-origin'
+        });
+        
+        if (worklogResponse.ok) {
+          const worklogData = await worklogResponse.json();
+          log('Estrutura de worklog existente:', worklogData);
+          
+          if (worklogData.worklogs && worklogData.worklogs.length > 0) {
+            log('Primeiro worklog como exemplo:', worklogData.worklogs[0]);
+          }
+        }
+      } catch (e) {
+        log('Erro ao buscar worklogs existentes:', e);
+      }
+      
+      // 2. Verificar campos personalizados
+      try {
+        const fieldsResponse = await fetch(`${jiraUrl}/rest/api/2/field`, {
+          credentials: 'same-origin'
+        });
+        
+        if (fieldsResponse.ok) {
+          const fields = await fieldsResponse.json();
+          const customFields = fields.filter(f => f.custom && (
+            f.name.toLowerCase().includes('work') ||
+            f.name.toLowerCase().includes('type') ||
+            f.name.toLowerCase().includes('account') ||
+            f.name.toLowerCase().includes('billing')
+          ));
+          
+          log('Campos customizados relevantes:', customFields);
+        }
+      } catch (e) {
+        log('Erro ao buscar campos:', e);
+      }
+      
+      // 3. Verificar metadados da issue
+      try {
+        const issueResponse = await fetch(`${jiraUrl}/rest/api/2/issue/${issueKey}?expand=editmeta`, {
+          credentials: 'same-origin'
+        });
+        
+        if (issueResponse.ok) {
+          const issueData = await issueResponse.json();
+          log('Metadados da issue:', issueData.editmeta);
+        }
+      } catch (e) {
+        log('Erro ao buscar metadados da issue:', e);
+      }
+      
+      log('=== FIM DA INVESTIGAÇÃO ===');
+      
+    } catch (error) {
+      log('Erro na investigação:', error);
+    }
+  }
+
+  // Função para construir comentário estruturado quando properties não funcionam
+  function buildStructuredComment(type, account, description) {
+    const parts = [];
+    
+    // Formato mais claro e estruturado
+    if (type) {
+      parts.push(`TIPO: ${type}`);
+    }
+    
+    if (account) {
+      parts.push(`ACCOUNT: ${account}`);
+    }
+    
+    // Separador visual
+    if (parts.length > 0 && description) {
+      parts.push('---');
+    }
+    
+    // Adiciona descrição do usuário
+    if (description) {
+      parts.push(description);
+    }
+    
+    return parts.join(' | ');
+  }
+
+  // Função para buscar worklogs de uma data específica (Tempo API)
+  async function getWorklogsForDate(issueKey, date, cfg) {
+    try {
+      const jiraUrl = cfg.baseUrl || window.location.origin;
+      
+      // Primeiro tenta buscar via API do Tempo
+      try {
+        // Busca o ID da issue
+        const issueResponse = await fetch(`${jiraUrl}/rest/api/2/issue/${issueKey}`, {
+          credentials: 'same-origin'
+        });
+        
+        if (issueResponse.ok) {
+          const issueData = await issueResponse.json();
+          const originTaskId = issueData.id;
+          
+          // Busca worklogs do Tempo para essa issue e data
+          const tempoResponse = await fetch(`${jiraUrl}/rest/tempo-timesheets/4/worklogs/search?originTaskId=${originTaskId}&from=${date}&to=${date}`, {
+            credentials: 'same-origin'
+          });
+          
+          if (tempoResponse.ok) {
+            const tempoData = await tempoResponse.json();
+            log('Worklogs encontrados via Tempo API:', tempoData);
+            
+            // Converte formato do Tempo para formato compatível
+            const worklogs = Array.isArray(tempoData) ? tempoData : (tempoData.results || []);
+            return worklogs.map(w => ({
+              id: w.id || w.tempoWorklogId,
+              timeSpentSeconds: w.timeSpentSeconds || 0,
+              started: w.started,
+              comment: w.comment || ''
+            }));
+          }
+        }
+      } catch (tempoError) {
+        log('Erro ao buscar via Tempo API:', tempoError);
+      }
+      
+      // Fallback para API padrão do JIRA
+      log('Usando API padrão do JIRA como fallback...');
+      
+      const response = await fetch(`${jiraUrl}/rest/api/2/issue/${issueKey}/worklog`, {
+        credentials: 'same-origin'
+      });
+
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+
+      const data = await response.json();
+      
+      // Filtra worklogs da data especificada
+      const targetDate = new Date(date + 'T00:00:00');
+      const worklogs = data.worklogs.filter(worklog => {
+        const worklogDate = new Date(worklog.started);
+        
+        const isSameDay = worklogDate.getFullYear() === targetDate.getFullYear() &&
+                         worklogDate.getMonth() === targetDate.getMonth() &&
+                         worklogDate.getDate() === targetDate.getDate();
+        
+        log('Comparing dates:', {
+          target: targetDate.toDateString(),
+          worklog: worklogDate.toDateString(),
+          isSame: isSameDay,
+          worklogId: worklog.id
+        });
+        
+        return isSameDay;
+      });
+
+      log('Found worklogs for date', date, ':', worklogs.length);
+      return worklogs;
+    } catch (error) {
+      log('Error fetching worklogs for date:', error);
+      return [];
+    }
+  }
+
+  // Variável para controlar se uma transição está sendo processada
+  let transitionInProgress = false;
+
+  function attachAll(cfg){
+    const anchors = document.querySelectorAll(cfg.transitionAnchorsSelector);
+    log(`Found ${anchors.length} transition anchors with selector: ${cfg.transitionAnchorsSelector}`);
+    
+    anchors.forEach((a, index) => {
+      if (a.__apontHooked) return;
+      a.__apontHooked = true;
+
+      log(`Hooking anchor ${index + 1}:`, {
+        text: a.textContent?.trim(),
+        href: a.href,
+        id: a.id,
+        className: a.className,
+        element: a
+      });
+
+      ['click','keydown','mousedown'].forEach(evt => {
+        // Adiciona múltiplos event listeners para garantir captura
+        a.addEventListener(evt, async (e) => {
+          // PRIMEIRA LINHA DE DEFESA - Bloqueia tudo se transição em progresso
+          if (transitionInProgress) {
+            log('Transition already in progress, blocking all events');
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            e.stopPropagation();
+            return false;
+          }
+          
+          if (e.type === 'keydown' && !['Enter',' '].includes(e.key)) return;
+          
+          // Evita múltiplos processamentos do mesmo evento
+          if (e.type === 'click' && e.detail > 1) {
+            log('Multiple clicks detected, ignoring');
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            e.stopPropagation();
+            return false;
+          }
+
+          log(`Event ${e.type} triggered on anchor:`, {
+            text: a.textContent?.trim(),
+            href: a.href,
+            target: e.target
+          });
+
+          try{
+            // Marca que uma transição está em progresso
+            transitionInProgress = true;
+            
+            // Timeout de segurança para liberar o lock
+            setTimeout(() => {
+              if (transitionInProgress) {
+                log('Releasing transition lock due to timeout');
+                transitionInProgress = false;
+              }
+            }, 10000); // 10 segundos
+            // Descobre o status alvo (ex.: "Analysis", "Done", etc.)
+            const target = extractTargetStatusFromLink(a);
+            log('Extracted target status:', target);
+            
+            if (isAllowed(target, cfg)) {
+              log('Status is allowed, proceeding without alert');
+              return; // permitido → sem alerta
+            }
+
+            const issueKey = extractIssueKey(cfg);
+            log('Extracted issue key:', issueKey);
+            
+            if (!issueKey) {
+              log('No issue key found, skipping');
+              return;
+            }
+
+            log('Fetching worklogs for issue:', issueKey);
+            const totalSeconds = await getTotalWorklogSeconds(issueKey, cfg);
+            const formatted = formatHhMm(totalSeconds);
+            log('Total worklog time:', formatted, `(${totalSeconds} seconds)`);
+
+            const msg =
+              `Alterar status para "${titleCase((target||'').trim() || '---')}".\n` +
+              `Tempo apontado até agora: ${formatted}.\n\n` +
+              `Deseja continuar?`;
+
+            log('Showing confirmation dialog with message:', msg);
+            
+            // Cria um diálogo customizado em vez de usar confirm()
+            const result = await showCustomDialog(msg, issueKey, cfg);
+            log('User response:', result);
+            
+            if (result === 'cancel'){
+              log('User cancelled - blocking transition');
+              e.preventDefault();
+              e.stopImmediatePropagation();
+              e.stopPropagation();
+              
+              // Remove qualquer comportamento de clique adicional
+              if (e.target && e.target.onclick) {
+                e.target.onclick = null;
+              }
+              
+              // Força o foco de volta para evitar submit por teclado
+              if (e.target) {
+                e.target.blur();
+              }
+              
+              // Libera o lock de transição
+              transitionInProgress = false;
+              
+              return false;
+            } else if (result === 'register') {
+              log('User chose to register worklog');
+              e.preventDefault();
+              e.stopImmediatePropagation();
+              e.stopPropagation();
+              
+              // Abre interface de registro de apontamento
+              await showWorklogRegistrationDialog(issueKey, cfg);
+              
+              // Libera o lock de transição
+              transitionInProgress = false;
+              
+              return false;
+            }
+            
+            // Se chegou até aqui, o usuário confirmou a transição (result === 'ok')
+            log('User confirmed transition, allowing to proceed');
+            // Deixa transitionInProgress = true para evitar múltiplas execuções
+            
+          }catch(err){
+            console.error('[Transition Alert]', err);
+            log('Error occurred:', err);
+            // Em erro, libera o lock
+            transitionInProgress = false;
+            // Em erro, não bloqueia.
+          }
+        }, true); // captura cedo
+        
+        // Event listener adicional para captura ainda mais agressiva
+        a.addEventListener('click', (e) => {
+          if (transitionInProgress) {
+            log('Secondary blocker activated - preventing click');
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            e.stopPropagation();
+            return false;
+          }
+        }, true);
+      });
+    });
+  }
+
+  // ---------- Ler status alvo a partir do link ----------
+  function extractTargetStatusFromLink(a){
+    log('Extracting target status from link:', a);
+    
+    // 1) lozenge de destino (direita)
+    const lozenge = a.querySelector('.transition-label .workflow-cell:last-child .jira-issue-status-lozenge');
+    if (lozenge?.textContent) {
+      log('Found lozenge:', lozenge.textContent.trim());
+      return lozenge.textContent.trim();
+    }
+
+    // 2) último span na célula de destino
+    const lastCell = a.querySelector('.transition-label .workflow-cell:last-child span');
+    if (lastCell?.textContent) {
+      log('Found lastCell span:', lastCell.textContent.trim());
+      return lastCell.textContent.trim();
+    }
+
+    // 3) qualquer lozenge
+    const anyLozenge = a.querySelector('.jira-issue-status-lozenge');
+    if (anyLozenge?.textContent) {
+      log('Found any lozenge:', anyLozenge.textContent.trim());
+      return anyLozenge.textContent.trim();
+    }
+
+    // 4) título ou aria-label
+    const ariaLabel = a.getAttribute('aria-label');
+    if (ariaLabel) {
+      log('Found aria-label:', ariaLabel);
+      return ariaLabel.replace(/\s+/g,' ').trim();
+    }
+
+    // 5) fallback: texto do link
+    const linkText = (a.innerText || a.textContent || '').replace(/\s+/g,' ').trim();
+    log('Using fallback text:', linkText);
+    return linkText;
+  }
+
+  // ---------- Regras ----------
+  function isAllowed(status, cfg){
+    const s = (status || '').trim();
+    log('Checking if status is allowed:', s);
+    log('Allowed statuses config:', cfg.allowedStatuses);
+    
+    try {
+      const allowed = cfg.allowedStatuses.some(rx => {
+        // Garante que rx é um RegExp válido
+        if (!(rx instanceof RegExp)) {
+          if (typeof rx === 'string') {
+            // Converte string para RegExp se necessário
+            rx = new RegExp(rx, 'i');
+          } else {
+            log('Invalid regex in allowedStatuses:', rx);
+            return false;
+          }
+        }
+        const matches = rx.test(s);
+        log(`Testing "${s}" against regex ${rx.source}:`, matches);
+        return matches;
+      });
+      
+      log(`Status "${s}" is ${allowed ? 'allowed' : 'blocked'}`);
+      return allowed;
+    } catch (error) {
+      log('Error in isAllowed:', error);
+      return false; // Em caso de erro, bloqueia por segurança
+    }
+  }
+
+  // ---------- Worklogs (soma paginada) ----------
+  async function getTotalWorklogSeconds(issueKey, cfg){
+    try {
+      const baseUrl = (cfg.baseUrl && cfg.baseUrl.trim()) || location.origin;
+      const base = cfg.apiTemplate
+        .replace('{baseUrl}', baseUrl.replace(/\/+$/,''))
+        .replace('{id}', encodeURIComponent(issueKey));
+
+      const pageSize = clamp(Number(cfg.worklogPageSize)||1000, 20, 1000);
+      let startAt = 0, total = 0, sum = 0;
+
+      do{
+        const url = `${base}?startAt=${startAt}&maxResults=${pageSize}`;
+        log('Fetching worklogs from:', url);
+        
+        const resp = await fetch(url, { credentials: 'include' });
+        if(!resp.ok) throw new Error('HTTP '+resp.status);
+        const data = await resp.json();
+
+        total = Number(data.total) || 0;
+        const wls = Array.isArray(data.worklogs) ? data.worklogs : [];
+        
+        log(`Received ${wls.length} worklogs (total: ${total})`);
+        
+        for (const wl of wls) sum += Number(wl.timeSpentSeconds) || 0;
+
+        startAt += wls.length;
+      } while (startAt < total);
+
+      log(`Total worklog seconds: ${sum}`);
+      return sum;
+    } catch (error) {
+      log('Error fetching worklogs:', error);
+      throw error;
+    }
+  }
+
+  // ---------- Utilidades ----------
+  function extractIssueKey(cfg){
+    try {
+      // Estratégia 1: DOM
+      if (cfg.demandIdStrategy === 'dom'){
+        const el = document.querySelector(cfg.demandIdDomSelector);
+        const key = el?.getAttribute('data-issue-key') || el?.value || null;
+        log('Extracted issue key from DOM:', key);
+        if (key) return key;
+      }
+      
+      // Estratégia 2: URL pathname
+      let rx = cfg.demandIdUrlRegex;
+      if (typeof rx === 'string'){
+        const m = rx.match(/^\/(.*)\/([gimsuy]*)$/);
+        rx = m ? new RegExp(m[1], m[2]) : new RegExp(rx, 'i');
+      }
+      
+      log('Testing URL path:', window.location.pathname, 'with regex:', rx);
+      const m2 = window.location.pathname.match(rx);
+      if (m2 && m2[1]) {
+        log('Extracted issue key from URL path:', m2[1]);
+        return m2[1];
+      }
+      
+      // Estratégia 3: URL completa
+      log('Testing full URL:', window.location.href, 'with regex:', rx);
+      const m3 = window.location.href.match(rx);
+      if (m3 && m3[1]) {
+        log('Extracted issue key from full URL:', m3[1]);
+        return m3[1];
+      }
+      
+      // Estratégia 4: Query params
+      const sp = new URLSearchParams(location.search);
+      const selectedIssue = sp.get('selectedIssue');
+      if (selectedIssue) {
+        log('Extracted issue key from query param:', selectedIssue);
+        return selectedIssue;
+      }
+      
+      // Estratégia 5: Buscar no DOM por elementos que contenham a issue key
+      const issueKeyPattern = /\b[A-Z][A-Z0-9]+-\d+\b/;
+      
+      // Buscar no título da página
+      const titleMatch = document.title.match(issueKeyPattern);
+      if (titleMatch) {
+        log('Extracted issue key from page title:', titleMatch[0]);
+        return titleMatch[0];
+      }
+      
+      // Buscar em elementos de breadcrumb ou cabeçalho
+      const breadcrumbs = document.querySelectorAll('.aui-nav-breadcrumbs a, .breadcrumbs a, h1, .issue-header');
+      for (const el of breadcrumbs) {
+        const match = el.textContent?.match(issueKeyPattern);
+        if (match) {
+          log('Extracted issue key from breadcrumb/header:', match[0]);
+          return match[0];
+        }
+      }
+      
+      log('No issue key found with any strategy');
+      return null;
+    } catch (error) {
+      log('Error extracting issue key:', error);
+      return null;
+    }
+  }
+
+  function formatHhMm(seconds){
+    const h = Math.floor(seconds / 3600);
+    const m = Math.floor((seconds % 3600) / 60);
+    return `${h}h ${String(m).padStart(2,'0')}m`;
+  }
+
+  const titleCase = s => s.replace(/\w\S*/g, t => t[0].toUpperCase() + t.slice(1));
+  const clamp = (v,min,max) => Math.max(min, Math.min(max, v));
+  
+  // Expõe algumas funções para debug no console
+  window.__bloqueioApontamento = {
+    config: () => window.__apontConfig,
+    reattach: () => attachAll(window.__apontConfig),
+    testSelector: (selector) => document.querySelectorAll(selector),
+    testExtraction: (element) => extractTargetStatusFromLink(element),
+    log: log
+  };
+})();
+})();

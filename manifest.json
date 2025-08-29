@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Bloqueio por Apontamento (Jira Server)",
+  "version": "1.7.2",
+  "description": "Bloqueia cancelar/concluir no Jira se a issue tiver worklogs. v1.3.2 - Correção do erro rx.test.",
+  "permissions": ["storage", "activeTab", "tabs"],
+  "host_permissions": ["https://jira.linx.com.br/*", "file://*/*"],
+  "content_scripts": [
+    {
+      "matches": ["https://jira.linx.com.br/*", "file://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "options_page": "options.html"
+}
